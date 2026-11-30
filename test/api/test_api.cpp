@@ -1069,15 +1069,13 @@ TEST_CASE("Test internal connections follow the interrupts of their base client"
 		REQUIRE_NOTHROW(grandchild.context->BlockingInterruptCheck());
 	}
 
-	SECTION("A query running on behalf of the base stops when the base is interrupted") {
-		REQUIRE_NO_FAIL(
-		    con.Query("CREATE MACRO slow_deleter(h) AS TABLE SELECT sum(i) AS s FROM range(100000000000) t(i)"));
+	SECTION("A query on an internal connection stops when the base is interrupted") {
 		auto start = std::chrono::steady_clock::now();
 		std::thread interrupter([&]() {
 			std::this_thread::sleep_for(std::chrono::milliseconds(200));
 			con.Interrupt();
 		});
-		auto result = con.Query("FROM destroy_external_resource('slow_deleter', 1)");
+		auto result = grandchild.Query("SELECT sum(i) AS s FROM range(100000000000) t(i)");
 		interrupter.join();
 		REQUIRE(result->HasError());
 		REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds(30));
