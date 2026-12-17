@@ -21,7 +21,6 @@
 
 namespace duckdb {
 class DatabaseInstance;
-class ClientContext;
 class Logger;
 class HTTPUtil;
 class HTTPRetryBudget;
@@ -208,7 +207,7 @@ public:
 	bool ShouldRetry() const;
 };
 
-struct BaseRequest {
+struct BaseRequest : public HTTPInterruptState {
 	BaseRequest(RequestType type, const string &url, const HTTPHeaders &headers, HTTPParams &params);
 	// Out-of-line so the symbol is emitted/exported for loadable (WASM side-module) extensions.
 	// Non-virtual on purpose: these types carry no vtable and are only destroyed as their concrete
@@ -225,12 +224,6 @@ struct BaseRequest {
 	bool try_request = false;
 	//! Borrowed operation-local budget; it must outlive all participating requests.
 	optional_ptr<HTTPRetryBudget> retry_budget;
-	//! Borrowed caller for this request only; it must outlive the request, including asynchronous I/O.
-	//! Callers must protect finalization and cleanup from interruption and expired deadlines.
-	optional_ptr<ClientContext> interrupt_context;
-	//! Request-local deadline in monotonic milliseconds (TimePoint::GetTickMs), independent of a query.
-	optional_idx deadline;
-	DUCKDB_API void InterruptCheck() const;
 
 	//! Requests will optionally contain their timings
 	bool have_request_timing = false;

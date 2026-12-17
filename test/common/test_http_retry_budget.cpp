@@ -35,15 +35,16 @@ TEST_CASE("HTTP request deadlines do not need a client context", "[http][intraqu
 	SECTION("retry backoff") {
 		const auto start = TimePoint::GetTickMs();
 		request.deadline = NumericCast<idx_t>(start + 200);
-		CHECK_THROWS_AS(HTTPUtil::RunRequestWithRetry(
-		                    [&]() {
-			                    attempts++;
-			                    auto response = make_uniq<HTTPResponse>(HTTPStatusCode::ServiceUnavailable_503);
-			                    response->headers.Insert("Retry-After", "5");
-			                    return response;
-		                    },
-		                    request, {}),
-		                InterruptException);
+		request.try_request = true;
+		auto response = HTTPUtil::RunRequestWithRetry(
+		    [&]() {
+			    attempts++;
+			    auto response = make_uniq<HTTPResponse>(HTTPStatusCode::ServiceUnavailable_503);
+			    response->headers.Insert("Retry-After", "5");
+			    return response;
+		    },
+		    request, {});
+		CHECK(response->status == HTTPStatusCode::ServiceUnavailable_503);
 		CHECK(attempts == 1);
 		CHECK(TimePoint::GetTickMs() - start < 1500);
 		CHECK(http.GetRetryQuota(request.proto_host_port)->Available() == HTTPRetryQuota::INITIAL_CAPACITY);

@@ -231,14 +231,6 @@ BaseRequest::BaseRequest(RequestType type, const string &url, const HTTPHeaders 
 // loadable side-module extensions (e.g. the aws/httpfs extensions) can link against them at load time.
 BaseRequest::~BaseRequest() = default;
 
-void BaseRequest::InterruptCheck() const {
-	if (deadline.IsValid() && NumericCast<idx_t>(TimePoint::GetTickMs()) >= deadline.GetIndex()) {
-		throw InterruptException("HTTP request deadline exceeded");
-	}
-	if (interrupt_context) {
-		interrupt_context->InterruptCheck();
-	}
-}
 GetRequestInfo::~GetRequestInfo() = default;
 PutRequestInfo::~PutRequestInfo() = default;
 HeadRequestInfo::~HeadRequestInfo() = default;

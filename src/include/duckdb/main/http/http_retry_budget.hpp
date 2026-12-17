@@ -10,6 +10,7 @@
 
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/time_point.hpp"
@@ -18,7 +19,16 @@
 namespace duckdb {
 
 struct HTTPParams;
-struct BaseRequest;
+class ClientContext;
+
+//! Borrowed for one operation, including any nested requests. Never stored on a pooled client.
+struct HTTPInterruptState {
+	//! Cleanup and transaction finalization must not inherit cancellation from a query.
+	optional_ptr<ClientContext> interrupt_context;
+	//! Independent absolute deadline in monotonic milliseconds (TimePoint::GetTickMs).
+	optional_idx deadline;
+	DUCKDB_API void InterruptCheck() const;
+};
 
 //! An attempt's decision; constructing one does not consume retry budget.
 //!
@@ -145,7 +155,7 @@ public:
 public:
 	//! Run once, then consume budget and wait before each requested retry. Exhaustion returns normally.
 	//! Callbacks establish replay safety; exceptions propagate without further retries.
-	DUCKDB_API void Run(const std::function<HTTPRetryDecision()> &attempt);
+	DUCKDB_API void Run(const std::function<HTTPRetryDecision()> &attempt, const HTTPInterruptState &interrupt = {});
 	//! Retries admitted for HTTP 429 or 503 responses.
 	DUCKDB_API uint64_t ThrottledRetries() const;
 	//! Retries admitted across all participating requests.
@@ -191,8 +201,8 @@ public:
 private:
 	//! Core's hook runs after admission/backoff, outside the attempt's transport-error handling.
 	void Run(const std::function<HTTPRetryDecision()> &attempt, const std::function<void()> &before_retry,
-	         optional_ptr<const BaseRequest> request);
-	bool ConsumeAndWait(const HTTPRetryDecision &decision, optional_ptr<const BaseRequest> request);
+	         const HTTPInterruptState &interrupt);
+	bool ConsumeAndWait(const HTTPRetryDecision &decision, const HTTPInterruptState &interrupt);
 	//! Admit a corrected re-send within MAX_CORRECTIONS.
 	bool AdmitCorrection();
 	uint64_t ThrottleExtraRetries() const;
