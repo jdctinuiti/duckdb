@@ -1,0 +1,268 @@
+diff --git a/src/http/httpfs_curl_client.cpp b/src/http/httpfs_curl_client.cpp
+--- a/src/http/httpfs_curl_client.cpp
++++ b/src/http/httpfs_curl_client.cpp
+@@ -333,6 +333,66 @@
+ 				client.curl->SetOption(CURLOPT_PROXYPASSWORD, params.http_proxy_password.c_str());
+ 			}
+ 		}
++	};
++
++	class RequestInterruptState {
++	public:
++		RequestInterruptState(HTTPFSCurlClient &client_p, BaseRequest &request_p)
++		    : client(client_p), request(request_p),
++		      enabled(bool(request_p.interrupt_context) || request_p.deadline.IsValid()) {
++			request.InterruptCheck();
++			if (!enabled) {
++				return;
++			}
++			try {
++				client.curl->SetOption(CURLOPT_XFERINFOFUNCTION, ProgressCallback);
++				client.curl->SetOption(CURLOPT_XFERINFODATA, this);
++				client.curl->SetOption(CURLOPT_NOPROGRESS, 0L);
++			} catch (...) {
++				client.curl.reset();
++				throw;
++			}
++		}
++
++		~RequestInterruptState() {
++			if (!enabled || !client.curl) {
++				return;
++			}
++			try {
++				client.curl->SetOption(CURLOPT_NOPROGRESS, 1L);
++				client.curl->SetOption(CURLOPT_XFERINFOFUNCTION, nullptr);
++				client.curl->SetOption(CURLOPT_XFERINFODATA, nullptr);
++			} catch (...) {
++				// A reusable handle must not retain a callback to this request.
++				client.curl.reset();
++			}
++		}
++
++		void RethrowInterrupt() const {
++			if (error) {
++				std::rethrow_exception(error);
++			}
++		}
++
++	private:
++		static int ProgressCallback(void *userp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
++			auto &state = *static_cast<RequestInterruptState *>(userp);
++			try {
++				state.RethrowInterrupt();
++				state.request.InterruptCheck();
++				return 0;
++			} catch (...) {
++				// Do not unwind through curl's C stack. Raise the original error after the transfer returns.
++				state.error = std::current_exception();
++				return 1;
++			}
++		}
++
++	private:
++		HTTPFSCurlClient &client;
++		BaseRequest &request;
++		const bool enabled;
++		std::exception_ptr error;
+ 	};
+ 
+ 	class GetTransferState {
+@@ -537,6 +597,7 @@
+ 	unique_ptr<HTTPResponse> Get(GetRequestInfo &info) override {
+ 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+ 		ResetRequestInfo();
++		RequestInterruptState interrupt(*this, info);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::GET_REQUEST);
+ 		}
+@@ -556,6 +617,7 @@
+ 			curl->SetOption(CURLOPT_HTTPHEADER, curl_headers.Get());
+ 			GetTransferState transfer(*this, info);
+ 			res = curl->Execute();
++			interrupt.RethrowInterrupt();
+ 			return transfer.Finish(res);
+ 		}
+ 	}
+@@ -567,6 +629,7 @@
+ 	unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
+ 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+ 		ResetRequestInfo();
++		RequestInterruptState interrupt(*this, info);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::HEAD_REQUEST);
+ 		}
+@@ -596,6 +659,7 @@
+ 			curl->SetOption(CURLOPT_HTTPGET, 1L);
+ 		}
+ 
++		interrupt.RethrowInterrupt();
+ 		request_info->response_code = curl->GetResponseCode();
+ 		return TransformBufferedResponseCurl(res);
+ 	}
+@@ -603,6 +667,7 @@
+ 	unique_ptr<HTTPResponse> Delete(DeleteRequestInfo &info) override {
+ 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+ 		ResetRequestInfo();
++		RequestInterruptState interrupt(*this, info);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::DELETE_REQUEST);
+ 		}
+@@ -630,12 +695,14 @@
+ 		}
+ 
+ 		// Get HTTP response status code
++		interrupt.RethrowInterrupt();
+ 		request_info->response_code = curl->GetResponseCode();
+ 		return TransformBufferedResponseCurl(res);
+ 	}
+ 
+ 	unique_ptr<HTTPResponse> Options(OptionsRequestInfo &info) override {
+ 		ResetRequestInfo();
++		RequestInterruptState interrupt(*this, info);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::OPTIONS_REQUEST);
+ 		}
+@@ -658,6 +725,7 @@
+ 			curl->SetOption(CURLOPT_CUSTOMREQUEST, nullptr);
+ 		}
+ 
++		interrupt.RethrowInterrupt();
+ 		request_info->response_code = curl->GetResponseCode();
+ 		return TransformBufferedResponseCurl(res);
+ 	}
+@@ -670,6 +738,7 @@
+ 	unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
+ 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+ 		ResetRequestInfo();
++		RequestInterruptState interrupt(*this, info);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::POST_REQUEST);
+ 			state->RecordBytesSent(info.buffer_in_len);
+@@ -707,6 +776,7 @@
+ 			res = curl->Execute();
+ 		}
+ 
++		interrupt.RethrowInterrupt();
+ 		request_info->response_code = curl->GetResponseCode();
+ 		info.buffer_out = request_info->body;
+ 
+@@ -830,6 +900,7 @@
+ 		auto &params = info.params.Cast<HTTPFSParams>();
+ 		AddUserAgentIfAvailable(params, info.headers);
+ 		ResetRequestInfo();
++		RequestInterruptState interrupt(*this, info);
+ 		if (state) {
+ 			state->RecordRequest(info.type);
+ 			state->RecordBytesSent(buffer_in_len);
+@@ -863,6 +934,7 @@
+ 			}
+ 		}
+ 
++		interrupt.RethrowInterrupt();
+ 		request_info->response_code = curl->GetResponseCode();
+ 		return TransformBufferedResponseCurl(res);
+ 	}
+diff --git a/src/http/httpfs_httplib_client.cpp b/src/http/httpfs_httplib_client.cpp
+--- a/src/http/httpfs_httplib_client.cpp
++++ b/src/http/httpfs_httplib_client.cpp
+@@ -1,5 +1,6 @@
+ #include "http/httpfs_client.hpp"
+ #include "http/http_state.hpp"
++#include "duckdb/common/limits.hpp"
+ #define CPPHTTPLIB_OPENSSL_SUPPORT
+ #include "httplib.hpp"
+ 
+@@ -165,7 +166,39 @@
+ 		}
+ 	}
+ 
++	void ConfigureRequestDeadline(BaseRequest &info) {
++		info.InterruptCheck();
++		auto remaining = time_t(0);
++		if (info.deadline.IsValid()) {
++			const auto now = NumericCast<idx_t>(TimePoint::GetTickMs());
++			const auto remaining_ms = info.deadline.GetIndex() > now ? info.deadline.GetIndex() - now : 1;
++			remaining = NumericCast<time_t>(
++			    MinValue<idx_t>(remaining_ms, NumericCast<idx_t>(NumericLimits<time_t>::Maximum())));
++		}
++		client->set_max_timeout(remaining);
++		auto seconds = NumericCast<time_t>(info.params.timeout);
++		auto useconds = NumericCast<time_t>(info.params.timeout_usec);
++		if (remaining) {
++			const auto deadline_seconds = remaining / 1000;
++			const auto deadline_useconds = (remaining % 1000) * 1000;
++			if (seconds > deadline_seconds || (seconds == deadline_seconds && useconds > deadline_useconds)) {
++				seconds = deadline_seconds;
++				useconds = deadline_useconds;
++			}
++		}
++		client->set_connection_timeout(seconds, useconds);
++		client->set_read_timeout(seconds, useconds);
++		client->set_write_timeout(seconds, useconds);
++		// Updating httplib's fields does not update a reused TLS socket's blocking I/O timeouts.
++		const auto socket = client->socket();
++		if (socket != INVALID_SOCKET) {
++			duckdb_httplib_openssl::detail::set_socket_opt_time(socket, SOL_SOCKET, SO_RCVTIMEO, seconds, useconds);
++			duckdb_httplib_openssl::detail::set_socket_opt_time(socket, SOL_SOCKET, SO_SNDTIMEO, seconds, useconds);
++		}
++	}
++
+ 	unique_ptr<HTTPResponse> Get(GetRequestInfo &info) override {
++		ConfigureRequestDeadline(info);
+ 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::GET_REQUEST);
+@@ -182,10 +215,12 @@
+ 		return transfer.Finish(std::move(result));
+ 	}
+ 	unique_ptr<HTTPResponse> Put(PutRequestInfo &info) override {
++		ConfigureRequestDeadline(info);
+ 		return SendBodyRequest(info, info.buffer_in, info.buffer_in_len, info.content_type, false);
+ 	}
+ 
+ 	unique_ptr<HTTPResponse> Head(HeadRequestInfo &info) override {
++		ConfigureRequestDeadline(info);
+ 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::HEAD_REQUEST);
+@@ -195,6 +230,7 @@
+ 	}
+ 
+ 	unique_ptr<HTTPResponse> Delete(DeleteRequestInfo &info) override {
++		ConfigureRequestDeadline(info);
+ 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::DELETE_REQUEST);
+@@ -204,6 +240,7 @@
+ 	}
+ 
+ 	unique_ptr<HTTPResponse> Options(OptionsRequestInfo &info) override {
++		ConfigureRequestDeadline(info);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::OPTIONS_REQUEST);
+ 		}
+@@ -212,11 +249,13 @@
+ 	}
+ 
+ 	unique_ptr<HTTPResponse> Patch(PatchRequestInfo &info) override {
++		ConfigureRequestDeadline(info);
+ 		// PatchRequestInfo borrows its body: buffer_in must stay alive until this synchronous request returns.
+ 		return SendBodyRequest(info, info.buffer_in, info.buffer_in_len, info.content_type, true);
+ 	}
+ 
+ 	unique_ptr<HTTPResponse> Post(PostRequestInfo &info) override {
++		ConfigureRequestDeadline(info);
+ 		AddUserAgentIfAvailable(info.params.Cast<HTTPFSParams>(), info.headers);
+ 		if (state) {
+ 			state->RecordRequest(RequestType::POST_REQUEST);
+@@ -224,6 +263,9 @@
+ 		}
+ 		// We use a custom Request method here, because there is no Post call with a contentreceiver in httplib
+ 		duckdb_httplib_openssl::Request req;
++		if (info.deadline.IsValid()) {
++			req.start_time_ = std::chrono::steady_clock::now();
++		}
+ 		if (info.send_post_as_get_request) {
+ 			req.method = "GET";
+ 		} else {
