@@ -22,7 +22,7 @@ static Value BindAndEvaluate(Connection &con, duckdb::unique_ptr<ParsedExpressio
 	auto &context = *con.context;
 	auto binder = Binder::CreateBinder(context);
 	ConstantBinder constant_binder(*binder, context, "test");
-	auto bound = constant_binder.Bind(expr);
+	auto bound = constant_binder.Bind(*expr);
 	auto value = ExpressionExecutor::EvaluateScalar(context, *bound, true);
 	con.Rollback();
 	return value;
@@ -134,7 +134,7 @@ TEST_CASE("ConstantExpression::FromValue round-trips pointer values", "[api]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 
-	for (auto pointer : {uintptr_t(0), uintptr_t(42), uintptr_t(1) << 40, ~uintptr_t(0)}) {
+	for (auto pointer : {uintptr_t(0), uintptr_t(42), uintptr_t(1) << (sizeof(uintptr_t) * 4), ~uintptr_t(0)}) {
 		auto original = Value::POINTER(pointer);
 		auto parsed = ConstantExpression::FromValue(original);
 		REQUIRE(parsed->Cast<ConstantExpression>().GetLiteral().IsPointer());

@@ -5,6 +5,7 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/index_map.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/index/art/art.hpp"
@@ -12,6 +13,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/constraints/list.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/comment_on_column_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -22,6 +24,7 @@
 #include "duckdb/planner/constraints/bound_unique_constraint.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_binder/alter_binder.hpp"
+#include "duckdb/planner/legacy_case.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
@@ -33,7 +36,10 @@
 #include "duckdb/storage/table/data_table_info.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/transaction/local_storage.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
 
 namespace duckdb {
 
@@ -49,86 +55,70 @@ IndexStorageInfo GetIndexInfo(const IndexConstraintType type, const bool v1_0_0_
 	return index_info;
 }
 
-static void CheckTypeIsSupported(const LogicalType &logical_type, AttachedDatabase &db) {
-	TypeVisitor::Contains(logical_type, [&](const LogicalType &type) {
-		if (type.IsAggregateState()) {
-			const auto storage_version = db.GetStorageManager().GetStorageVersion();
-
-			if (storage_version < StorageVersion::V2_0_0) {
-				auto required = GetStorageVersionName(StorageVersion::V2_0_0, false);
-				auto current = GetStorageVersionName(storage_version, false);
-
-				throw InvalidInputException("Aggregate state columns are not supported in storage versions prior to %s "
-				                            "(database %s is using storage version %s)",
-				                            required, db.GetName(), current);
-			}
-			return false;
-		}
-		switch (type.id()) {
-		case LogicalTypeId::TYPE: {
-			throw InvalidInputException("A table cannot be created with a 'TYPE' column");
-		} break;
-		case LogicalTypeId::STRUCT: {
-			const auto storage_version = db.GetStorageManager().GetStorageVersion();
-
-			if (storage_version < StorageVersion::V2_0_0 && StructType::GetChildCount(type) == 0) {
-				auto required = GetStorageVersionName(StorageVersion::V2_0_0, false);
-				auto current = GetStorageVersionName(storage_version, false);
-
-				throw InvalidInputException("Empty STRUCT columns are not supported in storage versions prior to %s "
-				                            "(database %s is using storage version %s)",
-				                            required, db.GetName(), current);
-			}
-		} break;
-		case LogicalTypeId::TUPLE: {
-			// TUPLEs are stored as unnamed STRUCTs on disk, which older engines reject - gate them to v2.0.0+
-			const auto storage_version = db.GetStorageManager().GetStorageVersion();
-
-			if (storage_version < StorageVersion::V2_0_0) {
-				auto required = GetStorageVersionName(StorageVersion::V2_0_0, false);
-				auto current = GetStorageVersionName(storage_version, false);
-
-				throw InvalidInputException("TUPLE columns are not supported in storage versions prior to %s "
-				                            "(database %s is using storage version %s)",
-				                            required, db.GetName(), current);
-			}
-		} break;
-		case LogicalTypeId::VARIANT: {
-			const auto storage_version = db.GetStorageManager().GetStorageVersion();
-
-			if (storage_version < Variant::VERSION_ADDED) {
-				auto required = GetStorageVersionName(Variant::VERSION_ADDED, false);
-				auto current = GetStorageVersionName(storage_version, false);
-
-				throw InvalidInputException("VARIANT columns are not supported in storage versions prior to %s "
-				                            "(database %s is using storage version %s)",
-				                            required, db.GetName(), current);
-			}
-		} break;
-		case LogicalTypeId::GEOMETRY: {
-			const auto storage_version = db.GetStorageManager().GetStorageVersion();
-
-			if (GeoType::HasCRS(type) && storage_version < Geometry::VERSION_ADDED) {
-				auto required = GetStorageVersionName(Geometry::VERSION_ADDED, false);
-				auto current = GetStorageVersionName(storage_version, false);
-
-				// TODO: Turn this into a hard error
-				auto &logger = Logger::Get(db.GetDatabase());
-				logger.WriteLog(DefaultLogType::NAME, LogLevel::LOG_WARNING,
-				                "GEOMETRY columns with coordinate reference system identifiers are not supported in "
-				                "storage versions prior "
-				                "to %s (database %s is using storage version %s). CRS will not be persisted.",
-				                required, db.GetName(), current);
-			}
-		} break;
-		default:
-			break;
-		}
-		return false;
-	});
+//! Throws when an expression an ALTER writes to the WAL holds an empty member name that the storage version of the
+//! database cannot replay, while a replayed ALTER was checked when it was issued
+static void CheckAlterExpressionCanBeReplayed(const AlterInfo &info, const ParsedExpression &expression,
+                                              AttachedDatabase &db) {
+	if (info.bind_mode == AlterBindMode::SKIP_BINDING) {
+		return;
+	}
+	db.GetStorageManager().CheckExpressionEmptyMemberNamesAreSupported(expression);
 }
 
-static void SetAlterDependencies(BoundCreateTableInfo &info, AlterInfo &alter_info) {
+//! Throws when a DEFAULT or generated expression an ALTER stores in the catalog holds an empty member name or a cast to
+//! a wide DECIMAL that the storage version of the database cannot store
+static void CheckAlterExpressionIsSupported(const AlterInfo &info, const ParsedExpression &expression,
+                                            AttachedDatabase &db) {
+	if (info.bind_mode == AlterBindMode::SKIP_BINDING) {
+		return;
+	}
+	CheckAlterExpressionCanBeReplayed(info, expression, db);
+	db.GetStorageManager().CheckExpressionDecimalsAreSupported(expression);
+}
+
+//! Throws when a field ALTER changes a STRUCT with an empty member name below the storage version that can replay it
+static void CheckFieldAlterIsSupported(const AlterInfo &info, const LogicalType &old_type, const LogicalType &new_type,
+                                       AttachedDatabase &db) {
+	if (info.bind_mode == AlterBindMode::SKIP_BINDING) {
+		return;
+	}
+	auto &storage_manager = db.GetStorageManager();
+	if (storage_manager.GetStorageVersion() >= StorageManager::EMPTY_MEMBER_NAMES_VERSION_ADDED) {
+		return;
+	}
+	if (TypeExpression::HasEmptyMemberName(old_type) || TypeExpression::HasEmptyMemberName(new_type)) {
+		throw InvalidInputException(storage_manager.GetUnsupportedPriorToVersionReason(
+		    "ALTERs that add, drop or rename a field of a STRUCT with an empty member name",
+		    StorageManager::EMPTY_MEMBER_NAMES_VERSION_ADDED));
+	}
+}
+
+static void CheckTypeIsSupported(const LogicalType &logical_type, AttachedDatabase &db) {
+	if (TypeVisitor::Contains(logical_type, LogicalTypeId::TYPE)) {
+		throw InvalidInputException("A table cannot be created with a 'TYPE' column");
+	}
+	db.GetStorageManager().CheckTypeIsSupported(logical_type);
+}
+
+static void SetAlterDependencies(ClientContext &context, BoundCreateTableInfo &info, AlterInfo &alter_info) {
+	// The foreign key dependency on the referenced parent table is registered when the table is created
+	// (DuckSchemaEntry::CreateTable), but it is not part of the stored create info - re-add it here,
+	// otherwise ALTER silently drops the dependency edge and allows the parent to be renamed or dropped.
+	for (auto &constraint : info.Base().constraints) {
+		if (constraint->type != ConstraintType::FOREIGN_KEY) {
+			continue;
+		}
+		auto &fk = constraint->Cast<ForeignKeyConstraint>();
+		if (fk.info.type != ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE) {
+			continue;
+		}
+		// a foreign key can only reference a table in the same schema
+		auto txn = info.schema.catalog.GetCatalogTransaction(context);
+		auto parent = info.schema.GetEntry(txn, CatalogType::TABLE_ENTRY, fk.info.table);
+		if (parent) {
+			info.Base().dependencies.AddDependency(*parent);
+		}
+	}
 	alter_info.new_dependencies = make_uniq<LogicalDependencyList>(info.Base().dependencies);
 }
 
@@ -152,6 +142,28 @@ DuckTableEntry::DuckTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, Bou
 			storage->SetIndexStorageInfo(std::move(info.indexes));
 		}
 		return;
+	}
+
+	// the default, generated and check expressions are written to the catalog, as are the generated column types
+	auto &storage_manager = catalog.GetAttached().GetStorageManager();
+	for (auto &col_def : columns.Logical()) {
+		if (col_def.Generated()) {
+			storage_manager.CheckDecimalWidthIsSupported(col_def.Type());
+			storage_manager.CheckExpressionDecimalsAreSupported(col_def.GeneratedExpression());
+			storage_manager.CheckEmptyMemberNamesAreSupported(col_def.Type(), "columns");
+			storage_manager.CheckExpressionEmptyMemberNamesAreSupported(col_def.GeneratedExpression());
+		}
+		if (col_def.HasDefaultValue()) {
+			storage_manager.CheckExpressionDecimalsAreSupported(col_def.DefaultValue());
+			storage_manager.CheckExpressionEmptyMemberNamesAreSupported(col_def.DefaultValue());
+		}
+	}
+	for (auto &constraint : constraints) {
+		if (constraint->type == ConstraintType::CHECK) {
+			storage_manager.CheckExpressionDecimalsAreSupported(*constraint->Cast<CheckConstraint>().expression);
+			storage_manager.CheckExpressionEmptyMemberNamesAreSupported(
+			    *constraint->Cast<CheckConstraint>().expression);
+		}
 	}
 
 	// create the physical storage
@@ -181,7 +193,8 @@ DuckTableEntry::DuckTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, Bou
 			auto column_indexes = unique.GetLogicalIndexes(columns);
 			if (info.indexes.empty()) {
 				auto index_info = GetIndexInfo(constraint_type, false, info.base, i);
-				storage->AddIndex(columns, column_indexes, constraint_type, std::move(index_info), index_oid);
+				storage->AddIndex(columns, column_indexes, constraint_type, std::move(index_info), index_oid,
+				                  unique.check_mode);
 				continue;
 			}
 
@@ -192,7 +205,8 @@ DuckTableEntry::DuckTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, Bou
 				index_storage_info.name = name_info.name;
 			}
 
-			storage->AddIndex(columns, column_indexes, constraint_type, std::move(index_storage_info), index_oid);
+			storage->AddIndex(columns, column_indexes, constraint_type, std::move(index_storage_info), index_oid,
+			                  unique.check_mode);
 			continue;
 		}
 
@@ -212,7 +226,8 @@ DuckTableEntry::DuckTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, Bou
 				if (info.indexes.empty()) {
 					auto constraint_type = IndexConstraintType::FOREIGN;
 					auto index_info = GetIndexInfo(constraint_type, false, info.base, i);
-					storage->AddIndex(columns, column_indexes, constraint_type, std::move(index_info), index_oid);
+					storage->AddIndex(columns, column_indexes, constraint_type, std::move(index_info), index_oid,
+					                  ConstraintCheckMode::DEFAULT);
 					continue;
 				}
 
@@ -224,7 +239,7 @@ DuckTableEntry::DuckTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, Bou
 				}
 
 				storage->AddIndex(columns, column_indexes, IndexConstraintType::FOREIGN, std::move(index_storage_info),
-				                  index_oid);
+				                  index_oid, ConstraintCheckMode::DEFAULT);
 			}
 		}
 	}
@@ -245,6 +260,10 @@ const ColumnList &DuckTableEntry::GetColumns() const {
 }
 
 unique_ptr<BaseStatistics> DuckTableEntry::GetStatistics(ClientContext &context, const StorageIndex &column_id) {
+	if (context.transaction.HasActiveTransaction() && context.transaction.ActiveTransaction().IsShared()) {
+		// connections sharing the transaction can write values outside of the statistics before the query reads them
+		return nullptr;
+	}
 	// Get the committed statistics
 	auto stats = storage->GetStatistics(context, column_id);
 	if (!stats) {
@@ -373,6 +392,8 @@ unique_ptr<CatalogEntry> DuckTableEntry::AlterEntry(ClientContext &context, Alte
 	}
 	case AlterTableType::ALTER_COLUMN_TYPE: {
 		auto &change_type_info = table_info.Cast<ChangeColumnTypeInfo>();
+		// Bind the same USING expression that this ALTER will write to the WAL.
+		LegacyCase::Normalize(*this, *change_type_info.expression);
 		return ChangeColumnType(context, change_type_info, AlterTableType::ALTER_COLUMN_TYPE);
 	}
 	case AlterTableType::FOREIGN_KEY_CONSTRAINT: {
@@ -432,27 +453,21 @@ static void RenameExpression(ParsedExpression &root_expr, RenameColumnInfo &info
 	});
 }
 
-// Keep struct literal defaults aligned with nested field renames.
+//! Remaps the default of a struct column with the mapping and the field defaults of the remap_struct call
 static unique_ptr<ParsedExpression> RemapStructDefault(unique_ptr<ParsedExpression> default_value,
-                                                       const LogicalType &new_type,
-                                                       unique_ptr<ParsedExpression> mapping) {
-	vector<unique_ptr<ParsedExpression>> children;
-	children.push_back(std::move(default_value));
-	children.push_back(ConstantExpression::FromValue(Value(new_type)));
-	children.push_back(std::move(mapping));
-	children.push_back(ConstantExpression::Null());
-	return make_uniq<FunctionExpression>("remap_struct", std::move(children));
-}
-
-//! The mapping argument of the remap_struct call, so nested defaults can be remapped with the same mapping
-static unique_ptr<ParsedExpression> GetRemapStructMapping(ChangeColumnTypeInfo &info) {
+                                                       const LogicalType &new_type, ChangeColumnTypeInfo &info) {
 	D_ASSERT(info.expression);
 	D_ASSERT(info.expression->GetExpressionClass() == ExpressionClass::FUNCTION);
 	auto &function = info.expression->Cast<FunctionExpression>();
 	D_ASSERT(function.FunctionName() == "remap_struct");
 	auto &arguments = function.GetArguments();
 	D_ASSERT(arguments.size() == 4);
-	return arguments[2].GetExpression().Copy();
+	vector<unique_ptr<ParsedExpression>> children;
+	children.push_back(std::move(default_value));
+	children.push_back(ConstantExpression::FromValue(Value(new_type)));
+	children.push_back(arguments[2].GetExpression().Copy());
+	children.push_back(arguments[3].GetExpression().Copy());
+	return make_uniq<FunctionExpression>("remap_struct", std::move(children));
 }
 
 unique_ptr<CatalogEntry> DuckTableEntry::RenameColumn(ClientContext &context, RenameColumnInfo &info) {
@@ -464,6 +479,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::RenameColumn(ClientContext &context, Re
 	create_info->temporary = temporary;
 	create_info->comment = comment;
 	create_info->tags = tags;
+	create_info->columns.Reserve(columns.LogicalColumnCount());
 	for (auto &col : columns.Logical()) {
 		auto copy = col.Copy();
 		if (rename_idx == col.Logical()) {
@@ -471,6 +487,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::RenameColumn(ClientContext &context, Re
 		}
 		if (col.Generated() && column_dependency_manager.IsDependencyOf(col.Logical(), rename_idx)) {
 			RenameExpression(copy.GeneratedExpressionMutable(), info, name);
+			CheckAlterExpressionIsSupported(info, copy.GeneratedExpression(), catalog.GetAttached());
 		}
 		create_info->columns.AddColumn(std::move(copy));
 	}
@@ -484,6 +501,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::RenameColumn(ClientContext &context, Re
 			// CHECK constraint: need to rename column references that refer to the renamed column
 			auto &check = copy->Cast<CheckConstraint>();
 			RenameExpression(*check.expression, info, name);
+			CheckAlterExpressionIsSupported(info, *check.expression, catalog.GetAttached());
 			break;
 		}
 		case ConstraintType::UNIQUE: {
@@ -510,7 +528,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::RenameColumn(ClientContext &context, Re
 			for (idx_t i = 0; i < columns.size(); i++) {
 				if (columns[i] == info.old_name) {
 					throw CatalogException(
-					    "Cannot rename column \"%s\" because this is involved in the foreign key constraint",
+					    "Cannot rename column %s because this is involved in the foreign key constraint",
 					    info.old_name);
 				}
 			}
@@ -523,7 +541,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::RenameColumn(ClientContext &context, Re
 	}
 	auto binder = Binder::CreateBinder(context);
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 
 	// Update any UPDATE OF triggers whose column list references the renamed column.
 	// Also detect concurrent uncommitted (or recently-committed) triggers that reference the same
@@ -549,8 +567,8 @@ unique_ptr<CatalogEntry> DuckTableEntry::RenameColumn(ClientContext &context, Re
 		    auto &trig = concurrent_entry.Cast<TriggerCatalogEntry>();
 		    for (const auto &col : trig.columns) {
 			    if (col == info.old_name) {
-				    throw TransactionException("Catalog write-write conflict on alter with \"%s\": trigger \"%s\" "
-				                               "references column \"%s\" which is being renamed",
+				    throw TransactionException("Catalog write-write conflict on alter with %s: trigger %s "
+				                               "references column %s which is being renamed",
 				                               name, trig.name, info.old_name);
 			    }
 		    }
@@ -578,6 +596,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddColumn(ClientContext &context, AddCo
 	create_info->comment = comment;
 	create_info->tags = tags;
 
+	create_info->columns.Reserve(columns.LogicalColumnCount() + 1);
 	for (auto &col : columns.Logical()) {
 		create_info->columns.AddColumn(col.Copy());
 	}
@@ -586,11 +605,17 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddColumn(ClientContext &context, AddCo
 	}
 
 	auto binder = Binder::CreateBinder(context);
-	binder->SetSearchPath(catalog, schema.name);
+	binder->SetSearchPath(catalog, schema.GetSchemaPath());
 	binder->BindLogicalType(info.new_column.TypeMutable());
 
 	// Check if type is supported in this database version
 	CheckTypeIsSupported(info.new_column.GetType(), catalog.GetAttached());
+	if (info.new_column.HasDefaultValue()) {
+		CheckAlterExpressionIsSupported(info, info.new_column.DefaultValue(), catalog.GetAttached());
+	}
+	if (info.new_column.Generated()) {
+		CheckAlterExpressionIsSupported(info, info.new_column.GeneratedExpression(), catalog.GetAttached());
+	}
 
 	info.new_column.SetOid(columns.LogicalColumnCount());
 	info.new_column.SetStorageOid(columns.PhysicalColumnCount());
@@ -604,11 +629,10 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddColumn(ClientContext &context, AddCo
 	if (info.bind_mode == AlterBindMode::SKIP_BINDING) {
 		// When replaying WAL, only Bind DEFAULT for added Column
 		auto &catalog_name = schema.ParentCatalog().GetName();
-		auto &schema_name = schema.name;
 		binder->BindDefaultValue(info.new_column, bound_defaults, catalog_name.GetIdentifierName(),
-		                         schema_name.GetIdentifierName());
+		                         schema.GetSchemaPath());
 	}
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 	auto new_storage = make_shared_ptr<DataTable>(context, *storage, info.new_column, *bound_defaults.back());
 	return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, new_storage, triggers);
 }
@@ -738,6 +762,10 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddField(ClientContext &context, AddFie
 	// follow the path - the parent column must exist regardless of IF NOT EXISTS (which only applies to the new field)
 	auto col_idx = GetColumnIndex(info.column_path[0], false);
 	auto &col = GetColumn(col_idx);
+	// the new field's default is stored with the ALTER (unlike the remap expression built from it below)
+	if (info.new_field.HasDefaultValue()) {
+		CheckAlterExpressionIsSupported(info, info.new_field.DefaultValue(), catalog.GetAttached());
+	}
 	auto res = AddFieldToStruct(col.Type(), info.column_path, info.new_field);
 	if (res.error.HasError()) {
 		if (!info.if_field_not_exists) {
@@ -745,6 +773,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddField(ClientContext &context, AddFie
 		}
 		return nullptr;
 	}
+	CheckFieldAlterIsSupported(info, col.Type(), res.new_type, catalog.GetAttached());
 
 	// construct the struct remapping expression
 	vector<unique_ptr<ParsedExpression>> children;
@@ -882,6 +911,9 @@ unique_ptr<CatalogEntry> DuckTableEntry::RemoveColumn(ClientContext &context, Re
 		throw CatalogException("Cannot drop column: column is a dependency of 1 or more generated column(s)");
 	}
 	bool dropped_column_is_generated = columns.GetColumn(LogicalIndex(removed_index)).Generated();
+	if (columns.LogicalColumnCount() > removed_columns.size() + 1) {
+		create_info->columns.Reserve(columns.LogicalColumnCount() - 1 - removed_columns.size());
+	}
 	for (auto &col : columns.Logical()) {
 		if (col.Logical() == removed_index || removed_columns.count(col.Logical())) {
 			continue;
@@ -897,13 +929,14 @@ unique_ptr<CatalogEntry> DuckTableEntry::RemoveColumn(ClientContext &context, Re
 	auto adjusted_indices = column_dependencies.RemoveColumn(removed_index, columns.LogicalColumnCount());
 
 	auto binder = Binder::CreateBinder(context);
+	binder->SetSearchPath(catalog, schema.GetSchemaPath());
 	auto bound_constraints = binder->BindConstraints(constraints, name, columns);
 
 	UpdateConstraintsOnColumnDrop(removed_index, adjusted_indices, info, *create_info, bound_constraints,
 	                              dropped_column_is_generated);
 
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 	if (columns.GetColumn(LogicalIndex(removed_index)).Generated()) {
 		return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, storage, triggers);
 	}
@@ -975,7 +1008,7 @@ DroppedFieldMapping DropFieldFromStruct(const LogicalType &type, const vector<Id
 	}
 
 	if (!found) {
-		result.error = ErrorData(CatalogException("Cannot drop field \"%s\" - it does not exist", dropped_entry));
+		result.error = ErrorData(CatalogException("Cannot drop field %s - it does not exist", dropped_entry));
 	} else {
 		result.mapping = Value::STRUCT(std::move(child_mapping));
 		result.new_type = LogicalType::ConstructNestedType(type, std::move(new_type_children));
@@ -999,6 +1032,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::RemoveField(ClientContext &context, Rem
 		}
 		return nullptr;
 	}
+	CheckFieldAlterIsSupported(info, col.Type(), res.new_type, catalog.GetAttached());
 
 	// construct the struct remapping expression
 	vector<unique_ptr<ParsedExpression>> children;
@@ -1075,7 +1109,7 @@ DroppedFieldMapping RenameFieldFromStruct(const LogicalType &type, const vector<
 		new_type_children.emplace_back(field_name, type_value);
 	}
 	if (!found) {
-		result.error = ErrorData(CatalogException("Cannot rename field \"%s\" - it does not exist", rename_entry));
+		result.error = ErrorData(CatalogException("Cannot rename field %s - it does not exist", rename_entry));
 	} else {
 		result.mapping = Value::STRUCT(std::move(child_mapping));
 		result.new_type = LogicalType::ConstructNestedType(type, std::move(new_type_children));
@@ -1094,6 +1128,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::RenameField(ClientContext &context, Ren
 	if (res.error.HasError()) {
 		res.error.Throw();
 	}
+	CheckFieldAlterIsSupported(info, col.Type(), res.new_type, catalog.GetAttached());
 
 	// construct the struct remapping expression
 	vector<unique_ptr<ParsedExpression>> children;
@@ -1125,11 +1160,14 @@ unique_ptr<CatalogEntry> DuckTableEntry::SetDefault(ClientContext &context, SetD
 	if (col.Generated()) {
 		throw BinderException("Cannot SET DEFAULT for generated column %s", col.Name());
 	}
+	if (info.expression) {
+		CheckAlterExpressionIsSupported(info, *info.expression, catalog.GetAttached());
+	}
 	col.SetDefaultValue(info.expression ? info.expression->Copy() : nullptr);
 
 	auto binder = Binder::CreateBinder(context);
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 	return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, storage, triggers);
 }
 
@@ -1152,7 +1190,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::SetNotNull(ClientContext &context, SetN
 
 	auto binder = Binder::CreateBinder(context);
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 
 	// Early return
 	if (has_not_null) {
@@ -1191,7 +1229,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::DropNotNull(ClientContext &context, Dro
 
 	auto binder = Binder::CreateBinder(context);
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 	return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, storage, triggers);
 }
 
@@ -1204,7 +1242,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::ChangeColumnType(ClientContext &context
 	}
 	// Bind type
 	auto type_binder = Binder::CreateBinder(context);
-	type_binder->SetSearchPath(catalog, schema.name);
+	type_binder->SetSearchPath(catalog, schema.GetSchemaPath());
 	type_binder->BindLogicalType(info.target_type);
 
 	auto change_idx = GetColumnIndex(info.column_path[0]);
@@ -1213,12 +1251,17 @@ unique_ptr<CatalogEntry> DuckTableEntry::ChangeColumnType(ClientContext &context
 	create_info->comment = comment;
 	create_info->tags = tags;
 
-	// Bind the USING expression.
+	// Bind the USING expression. Only a user's USING expression is checked: ADD/REMOVE/RENAME_FIELD build an
+	// internal remap expression that is not stored. The USING expression is replayed from the WAL but not stored in
+	// the catalog, so it may cast to a type the catalog of this storage version cannot hold.
+	if (alter_table_type == AlterTableType::ALTER_COLUMN_TYPE) {
+		CheckAlterExpressionCanBeReplayed(info, *info.expression, catalog.GetAttached());
+	}
 	auto binder = Binder::CreateBinder(context);
+	binder->SetSearchPath(catalog, schema.GetSchemaPath());
 	vector<LogicalIndex> bound_columns;
 	AlterBinder expr_binder(*binder, context, *this, bound_columns, info.target_type);
-	auto expression = info.expression->Copy();
-	auto bound_expression = expr_binder.Bind(expression);
+	auto bound_expression = expr_binder.Bind(*info.expression);
 
 	// Infer the target_type from the USING expression, if not set explicitly.
 	if (info.target_type == LogicalType::UNKNOWN) {
@@ -1229,6 +1272,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::ChangeColumnType(ClientContext &context
 	CheckTypeIsSupported(info.target_type, catalog.GetAttached());
 
 	auto bound_constraints = binder->BindConstraints(constraints, name, columns);
+	create_info->columns.Reserve(columns.LogicalColumnCount());
 	for (auto &col : columns.Logical()) {
 		auto copy = col.Copy();
 		if (change_idx == col.Logical()) {
@@ -1237,16 +1281,17 @@ unique_ptr<CatalogEntry> DuckTableEntry::ChangeColumnType(ClientContext &context
 				throw NotImplementedException("Changing types of generated columns is not supported yet");
 			}
 			copy.SetType(info.target_type);
-			if (alter_table_type == AlterTableType::RENAME_FIELD && copy.HasDefaultValue()) {
-				copy.SetDefaultValue(
-				    RemapStructDefault(copy.DefaultValue().Copy(), info.target_type, GetRemapStructMapping(info)));
+			if ((alter_table_type == AlterTableType::RENAME_FIELD || alter_table_type == AlterTableType::ADD_FIELD) &&
+			    copy.HasDefaultValue()) {
+				// the stored default is not cast yet, the mapping is for the old type of the column
+				auto old_default = make_uniq<CastExpression>(col.Type(), copy.DefaultValue().Copy());
+				copy.SetDefaultValue(RemapStructDefault(std::move(old_default), info.target_type, info));
 			}
 		}
 		// TODO: check if the generated_expression breaks, only delete it if it does
 		if (copy.Generated() && column_dependency_manager.IsDependencyOf(col.Logical(), change_idx)) {
 			throw BinderException(
-			    "This column is referenced by the generated column \"%s\", so its type can not be changed",
-			    copy.Name());
+			    "This column is referenced by the generated column %s, so its type can not be changed", copy.Name());
 		}
 		create_info->columns.AddColumn(std::move(copy));
 	}
@@ -1301,7 +1346,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::ChangeColumnType(ClientContext &context
 	}
 
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 
 	vector<StorageIndex> storage_oids;
 	for (idx_t i = 0; i < bound_columns.size(); i++) {
@@ -1333,6 +1378,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::SetColumnComment(ClientContext &context
 
 	auto binder = Binder::CreateBinder(context);
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
+	SetAlterDependencies(context, *bound_create_info, info);
 	return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, storage, triggers);
 }
 
@@ -1342,6 +1388,9 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddForeignKeyConstraint(AlterForeignKey
 	create_info->temporary = temporary;
 	create_info->comment = comment;
 	create_info->tags = tags;
+	// this path does not re-bind the table (it can run without a context during checkpoint load),
+	// so carry over the stored dependencies instead of re-collecting them
+	create_info->dependencies = dependencies;
 
 	create_info->columns = columns.Copy();
 	for (idx_t i = 0; i < constraints.size(); i++) {
@@ -1382,7 +1431,7 @@ unique_ptr<CatalogEntry> DuckTableEntry::DropForeignKeyConstraint(ClientContext 
 
 	auto binder = Binder::CreateBinder(context);
 	auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 	return make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, storage, triggers);
 }
 
@@ -1455,14 +1504,29 @@ unique_ptr<CatalogEntry> DuckTableEntry::AddConstraint(ClientContext &context, A
 		                              EnumUtil::ToString(info.constraint->type));
 	}
 
+	// The indexes of constraints must precede all other indexes. A concurrent CREATE INDEX is not visible as a
+	// dependency yet, so the new storage checks the indexes registered with it.
+	idx_t constraint_index_count = 0;
+	for (const auto &constraint : GetConstraints()) {
+		if (constraint->type == ConstraintType::UNIQUE) {
+			constraint_index_count++;
+		} else if (constraint->type == ConstraintType::FOREIGN_KEY) {
+			auto &fk = constraint->Cast<ForeignKeyConstraint>();
+			if (fk.info.type == ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE ||
+			    fk.info.type == ForeignKeyType::FK_TYPE_SELF_REFERENCE_TABLE) {
+				constraint_index_count++;
+			}
+		}
+	}
+
 	// We create a physical table with a new constraint and a new unique index.
 	const auto binder = Binder::CreateBinder(context);
 	const auto bound_constraint =
 	    binder->BindConstraint(*info.constraint, table_info.GetTableName(), table_info.columns);
 	const auto bound_create_info = binder->BindCreateTableInfo(std::move(create_info), schema, info.bind_mode);
-	SetAlterDependencies(*bound_create_info, info);
+	SetAlterDependencies(context, *bound_create_info, info);
 
-	auto new_storage = make_shared_ptr<DataTable>(context, *storage, *bound_constraint);
+	auto new_storage = make_shared_ptr<DataTable>(context, *storage, *bound_constraint, constraint_index_count);
 	auto new_entry = make_uniq<DuckTableEntry>(catalog, schema, *bound_create_info, new_storage, triggers);
 	return std::move(new_entry);
 }
@@ -1481,8 +1545,8 @@ void DuckTableEntry::SetAsRoot() {
 	storage->SetTableName(name);
 }
 
-void DuckTableEntry::CommitAlter(string &column_name, CommitDropState &drop_state) {
-	D_ASSERT(!column_name.empty());
+void DuckTableEntry::CommitAlter(const Identifier &column_name, CommitDropState &drop_state) {
+	D_ASSERT(column_name.IsSet());
 	optional_idx logical_column_idx;
 	idx_t column_position = 0;
 	for (auto &col : columns.Logical()) {
@@ -1506,7 +1570,7 @@ void DuckTableEntry::CommitAlter(string &column_name, CommitDropState &drop_stat
 }
 
 void DuckTableEntry::CommitDrop(CommitDropState &drop_state) {
-	storage->CommitDropTable(drop_state);
+	drop_state.DropTable(storage);
 }
 
 DataTable &DuckTableEntry::GetStorage() {
@@ -1518,7 +1582,7 @@ TableFunction DuckTableEntry::GetScanFunction(ClientContext &context, unique_ptr
 	return TableScanFunction::GetFunction();
 }
 
-vector<ColumnSegmentInfo> DuckTableEntry::GetColumnSegmentInfo(const QueryContext &context,
+vector<ColumnSegmentInfo> DuckTableEntry::GetColumnSegmentInfo(Context &context,
                                                                const ColumnSegmentInfoScanOptions &options) {
 	return storage->GetColumnSegmentInfo(context, options);
 }
@@ -1527,7 +1591,7 @@ void DuckTableEntry::InitializeColumnSegmentInfoScan(ColumnSegmentInfoScanState 
 	storage->InitializeColumnSegmentInfoScan(state);
 }
 
-bool DuckTableEntry::ScanColumnSegmentInfo(const QueryContext &context, ColumnSegmentInfoScanState &state,
+bool DuckTableEntry::ScanColumnSegmentInfo(Context &context, ColumnSegmentInfoScanState &state,
                                            vector<ColumnSegmentInfo> &result) {
 	return storage->ScanColumnSegmentInfo(context, state, result);
 }
@@ -1537,6 +1601,12 @@ TableStorageInfo DuckTableEntry::GetStorageInfo(ClientContext &context) {
 }
 
 optional_ptr<CatalogEntry> DuckTableEntry::CreateTrigger(CatalogTransaction transaction, CreateTriggerInfo &info) {
+	LegacyCase::Normalize(catalog, info);
+	if (catalog.GetAttached().HasStorageManager()) {
+		// a catalog API caller does not go through the CREATE binder
+		catalog.GetAttached().GetStorageManager().CheckLimitByIsSupported(info);
+		catalog.GetAttached().GetStorageManager().CheckScopedMacrosAreSupported(info);
+	}
 	auto trigger = make_uniq<TriggerCatalogEntry>(catalog, schema, info);
 	auto entry_name = trigger->name;
 	LogicalDependencyList dependencies = trigger->dependencies;
@@ -1566,8 +1636,8 @@ optional_ptr<CatalogEntry> DuckTableEntry::GetTrigger(CatalogTransaction transac
 	return triggers->GetEntry(transaction, name);
 }
 
-void DuckTableEntry::ScanTriggersNonTransactional(const std::function<void(CatalogEntry &)> &callback) {
-	triggers->Scan(callback);
+void DuckTableEntry::ScanTriggers(VisibilityBound bound, const std::function<void(CatalogEntry &)> &callback) {
+	triggers->Scan(bound, callback);
 }
 
 bool DuckTableEntry::DropTrigger(CatalogTransaction transaction, const Identifier &name, bool cascade) {

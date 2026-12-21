@@ -10,10 +10,13 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/common/checksum.hpp"
+#include "duckdb/common/thread.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/common/encryption_functions.hpp"
 #include "duckdb/common/encryption_key_manager.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/execution/index/fixed_size_buffer.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/storage/single_file_block_manager.hpp"
 #include "duckdb/storage/storage_manager.hpp"
@@ -47,21 +50,26 @@ StorageManager &WriteAheadLog::GetStorageManager() {
 	return storage_manager;
 }
 
-BufferedFileWriter &WriteAheadLog::Initialize() {
+WriteStream &WriteAheadLog::Initialize() {
 	if (Initialized()) {
 		return *writer;
 	}
 	lock_guard<mutex> lock(wal_lock);
-	if (!writer) {
-		writer =
-		    make_uniq<BufferedFileWriter>(FileSystem::Get(GetDatabase()), wal_path,
+	if (!Initialized()) {
+		auto new_writer =
+		    make_uniq<BufferedFileWriter>(FileSystem::Get(GetDatabase()), GetDatabase().GetContext(), wal_path,
 		                                  FileFlags::FILE_FLAGS_WRITE | FileFlags::FILE_FLAGS_FILE_CREATE |
 		                                      FileFlags::FILE_FLAGS_APPEND | FileFlags::FILE_FLAGS_MULTI_CLIENT_ACCESS);
 		if (init_state == WALInitState::UNINITIALIZED_REQUIRES_TRUNCATE) {
-			writer->Truncate(storage_manager.GetWALSize());
+			auto target_size = storage_manager.GetWALSize();
+			new_writer->Truncate(target_size);
+			base_file_size = target_size;
 		} else {
-			storage_manager.SetWALSize(writer->GetFileSize());
+			base_file_size = new_writer->GetFileSize();
+			storage_manager.SetWALSize(base_file_size);
 		}
+		base_written = new_writer->GetTotalWritten();
+		writer = std::move(new_writer);
 		init_state = WALInitState::INITIALIZED;
 	}
 	return *writer;
@@ -72,6 +80,13 @@ idx_t WriteAheadLog::GetTotalWritten() const {
 		return 0;
 	}
 	return writer->GetTotalWritten();
+}
+
+idx_t WriteAheadLog::GetFileSize() const {
+	if (!Initialized()) {
+		return storage_manager.GetWALSize();
+	}
+	return GetCurrentFileSize();
 }
 
 void WriteAheadLog::Truncate(idx_t size) {
@@ -85,11 +100,21 @@ void WriteAheadLog::Truncate(idx_t size) {
 		return;
 	}
 	writer->Truncate(size);
-	storage_manager.SetWALSize(writer->GetFileSize());
+	base_file_size = size;
+	base_written = writer->GetTotalWritten();
+	storage_manager.SetWALSize(size);
 }
 
 bool WriteAheadLog::Initialized() const {
 	return init_state == WALInitState::INITIALIZED;
+}
+
+idx_t WriteAheadLog::GetCurrentFileSize() const {
+	D_ASSERT(writer);
+	D_ASSERT(writer->GetTotalWritten() >= base_written);
+	auto current_size = base_file_size + (writer->GetTotalWritten() - base_written);
+	D_ASSERT(current_size == writer->GetFileSize());
+	return current_size;
 }
 
 //===--------------------------------------------------------------------===//
@@ -97,12 +122,28 @@ bool WriteAheadLog::Initialized() const {
 //===--------------------------------------------------------------------===//
 class ChecksumWriter : public WriteStream {
 public:
-	explicit ChecksumWriter(WriteAheadLog &wal) : wal(wal), memory_stream(BufferAllocator::Get(wal.GetDatabase())) {
+	static constexpr idx_t INLINE_BUFFER_SIZE = 2048;
+
+	explicit ChecksumWriter(WriteAheadLog &wal) : wal(wal) {
 	}
 
 	void WriteData(const_data_ptr_t buffer, idx_t write_size) override {
-		// buffer data into the memory stream
-		memory_stream.WriteData(buffer, write_size);
+		if (write_size == 0) {
+			return;
+		}
+		if (!overflow_stream) {
+			if (write_size <= INLINE_BUFFER_SIZE - inline_size) {
+				memcpy(inline_buffer + inline_size, buffer, write_size);
+				inline_size += write_size;
+				return;
+			}
+			auto initial_capacity = NextPowerOfTwo(inline_size + write_size);
+			overflow_stream = make_uniq<MemoryStream>(BufferAllocator::Get(wal.GetDatabase()), initial_capacity);
+			if (inline_size > 0) {
+				overflow_stream->WriteData(inline_buffer, inline_size);
+			}
+		}
+		overflow_stream->WriteData(buffer, write_size);
 	}
 
 	void Flush() {
@@ -119,25 +160,23 @@ public:
 			return FlushEncrypted();
 		}
 
-		auto data = memory_stream.GetData();
-		auto size = memory_stream.GetPosition();
+		auto data = GetData();
+		auto size = GetSize();
 		// compute the checksum over the entry
 		auto checksum = Checksum(data, size);
 		// write the checksum and the length of the entry
 		stream->Write<uint64_t>(size);
 		stream->Write<uint64_t>(checksum);
 		// write data to the underlying stream
-		stream->WriteData(memory_stream.GetData(), memory_stream.GetPosition());
-		// rewind the buffer
-		memory_stream.Rewind();
+		stream->WriteData(data, size);
 	}
 
 	void FlushEncrypted() {
 		auto &catalog = wal.GetDatabase().GetCatalog().Cast<DuckCatalog>();
 		auto encryption_key_id = catalog.GetEncryptionKeyId();
 
-		auto data = memory_stream.GetData();
-		auto size = memory_stream.GetPosition();
+		auto data = GetData();
+		auto size = GetSize();
 
 		// compute the checksum over the entry
 		auto checksum = Checksum(data, size);
@@ -166,7 +205,7 @@ public:
 		//! store the checksum in the temp buffer
 		memcpy(temp_buf.get(), &checksum, sizeof(checksum));
 		//! checksum + entry in the temp buf
-		memcpy(temp_buf.get() + sizeof(checksum), memory_stream.GetData(), memory_stream.GetPosition());
+		memcpy(temp_buf.get() + sizeof(checksum), data, size);
 
 		//! encrypt the temp buf
 		encryption_state->InitializeEncryption(nonce, keys.GetKey(encryption_key_id));
@@ -183,9 +222,6 @@ public:
 			D_ASSERT(!tag.IsAllZeros());
 			stream->WriteData(tag.data(), tag.size());
 		}
-
-		// rewind the buffer
-		memory_stream.Rewind();
 	}
 
 	WriteAheadLog &GetWAL() {
@@ -193,9 +229,20 @@ public:
 	}
 
 private:
+	const_data_ptr_t GetData() const {
+		return overflow_stream ? overflow_stream->GetData() : inline_buffer;
+	}
+
+	idx_t GetSize() const {
+		return overflow_stream ? overflow_stream->GetPosition() : inline_size;
+	}
+
+private:
 	WriteAheadLog &wal;
 	optional_ptr<WriteStream> stream;
-	MemoryStream memory_stream;
+	unique_ptr<MemoryStream> overflow_stream;
+	idx_t inline_size = 0;
+	data_t inline_buffer[INLINE_BUFFER_SIZE];
 };
 
 class WriteAheadLogSerializer {
@@ -244,7 +291,7 @@ private:
 //===--------------------------------------------------------------------===//
 void WriteAheadLog::WriteHeader() {
 	D_ASSERT(writer);
-	if (writer->GetFileSize() > 0) {
+	if (GetCurrentFileSize() > 0) {
 		// Already written - no need to write a header.
 		return;
 	}
@@ -341,7 +388,8 @@ void WriteAheadLog::WriteSequenceValue(SequenceValue val) {
 	WriteAheadLogSerializer serializer(*this, WALType::SEQUENCE_VALUE);
 	// last_value (id 105) is only serialized from storage version v2.0.0 onwards, and is omitted when unset
 	serializer.WriteEntry(WALSequenceValue(QualifiedName(sequence.schema.GetSchemaPath(), sequence.name),
-	                                       val.usage_count, val.counter, val.entry->GetData().last_value));
+	                                       val.usage_count, val.counter,
+	                                       val.has_last_value ? optional<int64_t>(val.last_value) : nullopt));
 	serializer.End();
 }
 
@@ -376,33 +424,22 @@ void WriteAheadLog::WriteDropTableMacro(const TableMacroCatalogEntry &entry) {
 // Indexes
 //===--------------------------------------------------------------------===//
 
-case_insensitive_map_t<Value> GetIndexSerializationOptions(AttachedDatabase &db) {
-	case_insensitive_map_t<Value> options;
+void SerializeIndex(AttachedDatabase &db, WriteAheadLogSerializer &serializer, TableIndexList &list, idx_t index_oid) {
 	auto storage_version = db.GetStorageManager().GetStorageVersion();
-	// Before: serialization version 3
-	auto v1_0_0_storage = StorageManager::IsPriorToVersion(StorageVersion::V1_2_0, storage_version);
-	if (!v1_0_0_storage) {
-		options["v1_0_0_storage"] = v1_0_0_storage;
-	}
-	return options;
-}
-
-void WriteIndexStorage(WriteAheadLogSerializer &serializer, unique_ptr<IndexStorageInfo> info) {
+	auto info = list.SerializeToWAL(index_oid, storage_version);
 	if (!info) {
 		return;
 	}
+
 	serializer.WriteProperty(102, "index_storage_info", *info);
 	serializer.WriteList(103, "index_storage", info->buffers.size(), [&](Serializer::List &list, idx_t i) {
 		auto &buffers = info->buffers[i];
-		for (auto buffer : buffers) {
-			list.WriteElement(buffer.buffer_ptr, buffer.allocation_size);
+		for (auto &buffer_info : buffers) {
+			// Pin the buffer while writing it.
+			SegmentHandle handle(*buffer_info.buffer, 0);
+			list.WriteElement(handle.GetPtr(), buffer_info.allocation_size);
 		}
 	});
-}
-
-void SerializeIndex(AttachedDatabase &db, WriteAheadLogSerializer &serializer, TableIndexList &list, idx_t index_oid) {
-	auto options = GetIndexSerializationOptions(db);
-	WriteIndexStorage(serializer, list.SerializeToWAL(index_oid, options));
 }
 
 void WriteAheadLog::WriteCreateIndex(const IndexCatalogEntry &entry) {
@@ -504,12 +541,6 @@ void WriteAheadLog::WriteRowGroupData(const PersistentCollectionData &data) {
 	WriteAheadLogSerializer serializer(*this, WALType::ROW_GROUP_DATA);
 	serializer.WriteProperty(101, "row_group_data", data);
 	serializer.End();
-
-	// mark written blocks as checkpointed
-	auto &block_manager = GetDatabase().GetStorageManager().GetBlockManager();
-	for (auto &block_id : data.GetBlockIds()) {
-		block_manager.MarkBlockAsCheckpointed(block_id);
-	}
 }
 
 void WriteAheadLog::WriteDelete(DataChunk &chunk) {
@@ -549,8 +580,8 @@ void WriteAheadLog::WriteAlter(CatalogEntry &entry, const AlterInfo &info) {
 	auto &parent = entry.Parent().Cast<DuckTableEntry>();
 	auto added_oids = parent.GetAddedUniqueIndexOids(table);
 	if (added_oids.size() != 1) {
-		throw InternalException("WriteAlter: expected one added UNIQUE constraint on table \"%s\", found %llu",
-		                        parent.name, added_oids.size());
+		throw InternalException("WriteAlter: expected one added UNIQUE constraint on table %s, found %llu", parent.name,
+		                        added_oids.size());
 	}
 	auto &list = parent.GetStorage().GetDataTableInfo()->GetIndexes();
 	SerializeIndex(GetDatabase(), serializer, list, added_oids[0]);
@@ -564,14 +595,89 @@ void WriteAheadLog::Flush() {
 	if (!writer) {
 		return;
 	}
+	SyncUpTo(FlushMarker());
+}
+
+idx_t WriteAheadLog::FlushMarker() {
+	if (!writer) {
+		// nothing was ever written to this WAL: there is nothing to make durable
+		return 0;
+	}
 
 	// write an empty entry
 	WriteAheadLogSerializer serializer(*this, WALType::WAL_FLUSH);
 	serializer.End();
 
-	// flushes all changes made to the WAL to disk
+	// push to the OS without syncing: SyncUpTo does that, potentially batched with other commits
+	writer->Flush();
+	storage_manager.SetWALSize(GetCurrentFileSize());
+	auto marker_offset = writer->GetTotalWritten();
+	{
+		lock_guard<mutex> guard(sync_lock);
+		if (marker_offset > requested_sync_offset) {
+			requested_sync_offset = marker_offset;
+		}
+	}
+	return marker_offset;
+}
+
+void WriteAheadLog::SyncUpTo(idx_t offset) {
+	D_ASSERT(writer && offset > 0);
+	auto &db_instance = GetDatabase().GetDatabase();
+	auto fsync_sleep_ms = Settings::Get<DebugWalFsyncSleepMsSetting>(db_instance);
+	auto force_fsync_failure = Settings::Get<DebugForceWalFsyncFailureSetting>(db_instance);
+	unique_lock<mutex> guard(sync_lock);
+	// durable_offset only advances on successful syncs, so an offset it covers stays durable
+	while (durable_offset < offset) {
+		if (sync_failed) {
+			throw IOException("Cannot sync WAL \"%s\": a previous sync of this WAL has failed", wal_path);
+		}
+		if (sync_in_flight) {
+			// one sync at a time: the next syncer covers every marker flushed meanwhile
+			sync_cv.wait(guard);
+			continue;
+		}
+		// sync everything flushed so far, on behalf of every waiter
+		auto target = requested_sync_offset;
+		sync_in_flight = true;
+		guard.unlock();
+		ErrorData error;
+		try {
+			if (fsync_sleep_ms > 0) {
+				ThreadUtil::SleepMs(fsync_sleep_ms);
+			}
+			if (force_fsync_failure) {
+				throw IOException("debug_force_wal_fsync_failure: injected WAL fsync failure");
+			}
+			writer->SyncHandle();
+		} catch (std::exception &ex) {
+			error = ErrorData(ex);
+		}
+		guard.lock();
+		sync_in_flight = false;
+		if (error.HasError()) {
+			// the OS may have dropped the dirty pages: this WAL must never be synced again
+			sync_failed = true;
+			auto &attached = GetDatabase();
+			if (attached.SupportsScopedInvalidation()) {
+				attached.Invalidate("syncing its WAL failed", error.RawMessage());
+			}
+		} else {
+			durable_offset = target;
+		}
+		sync_cv.notify_all();
+		if (error.HasError()) {
+			error.Throw();
+		}
+	}
+}
+
+void WriteAheadLog::Sync() {
+	if (!writer) {
+		return;
+	}
 	writer->Sync();
-	storage_manager.SetWALSize(writer->GetFileSize());
+	storage_manager.SetWALSize(GetCurrentFileSize());
 }
 
 void WriteAheadLog::IncrementWALEntriesCount() {

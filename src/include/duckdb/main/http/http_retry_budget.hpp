@@ -28,7 +28,6 @@ struct HTTPParams;
 //! status core recorded; a coordinator-owned budget waits for the coordinator's report.
 class HTTPRetryDecision {
 	friend class HTTPRetryBudget;
-	friend class HTTPUtil;
 
 public:
 	//! Stop without judging the operation: a nested loop leaves the decision to the coordinator. The outermost loop of
@@ -75,11 +74,13 @@ public:
 	//! Refund for a request that succeeded without retrying.
 	static constexpr int64_t NO_RETRY_REFUND = 1;
 	//! A quota untouched for this long is full again when it is next used.
-	static constexpr int64_t IDLE_RESET_MS = 60 * 1000;
+	static constexpr int64_t IDLE_RESET_MS = int64_t(60) * 1000;
 
 public:
 	//! Take `cost` tokens; false (and nothing taken) when fewer are available.
 	DUCKDB_API bool TryAcquire(int64_t cost, int64_t now_ms = TimePoint::GetTickMs());
+	//! Take `cost` tokens, or all that are left when fewer are available; returns the number taken.
+	DUCKDB_API int64_t AcquireUpTo(int64_t cost, int64_t now_ms = TimePoint::GetTickMs());
 	//! Return tokens, never above the initial capacity.
 	DUCKDB_API void Release(int64_t amount, int64_t now_ms = TimePoint::GetTickMs());
 	DUCKDB_API int64_t Available() const;
@@ -105,6 +106,24 @@ enum class HTTPRetryOutcomeOwner : uint8_t {
 	//! Success/Failure decision or ReportSuccess/ReportFailure after its loop; core's status is never final for it.
 	//! An operation whose coordinator never reports stays charged, like one whose outcome is unknown.
 	COORDINATOR
+};
+
+//! Why a retry loop stopped, independent of the operation's success or failure.
+enum class HTTPRetryStopReason : uint8_t {
+	//! The loop stopped without refusing another attempt.
+	NONE,
+	//! The requested retry exceeded its attempt limit.
+	RETRY_LIMIT,
+	//! The host quota refused the requested retry.
+	HOST_QUOTA,
+	//! The requested correction exceeded MAX_CORRECTIONS.
+	CORRECTION_LIMIT
+};
+
+//! A throttled retry charged to the quota of a host
+struct HTTPThrottledRetryCharge {
+	shared_ptr<HTTPRetryQuota> quota;
+	int64_t cost;
 };
 
 //! Operation-local budget shared by synchronous nested retry loops, never concurrent loops. One budget is one
@@ -133,9 +152,10 @@ public:
 	HTTPRetryBudget &operator=(const HTTPRetryBudget &) = delete;
 
 public:
-	//! Run once, then consume budget and wait before each requested retry. Exhaustion returns normally.
-	//! Callbacks establish replay safety; exceptions propagate without further retries.
-	DUCKDB_API void Run(const std::function<HTTPRetryDecision()> &attempt);
+	//! Run once, then consume budget and wait before each requested retry. Return this run's stop reason.
+	//! Nested runs share admission limits, not stop reasons. Callbacks must establish replay safety.
+	//! Exceptions propagate without further retries.
+	DUCKDB_API HTTPRetryStopReason Run(const std::function<HTTPRetryDecision()> &attempt);
 	//! Retries admitted for HTTP 429 or 503 responses.
 	DUCKDB_API uint64_t ThrottledRetries() const;
 	//! Retries admitted across all participating requests.
@@ -148,17 +168,14 @@ public:
 	//! Most attempts the operation can make: the first one, `http_retries`, the throttle extras and the corrected
 	//! re-sends made so far, so that every numbered attempt stays within the bound advertised with it.
 	DUCKDB_API uint64_t MaxAttempts() const;
-	//! Whether the current Run refused a retry because the host's quota ran out.
-	DUCKDB_API bool QuotaExhausted() const;
-	//! Whether the current Run refused a corrected re-send because MAX_CORRECTIONS were made already.
-	DUCKDB_API bool CorrectionsExhausted() const;
 	//! Charge the next admitted retries to this host's quota; a request to another host rebinds.
 	DUCKDB_API void BindQuota(shared_ptr<HTTPRetryQuota> quota);
 	//! Who settles this operation's outcome.
 	DUCKDB_API HTTPRetryOutcomeOwner Owner() const;
 	//! The coordinator's final word, for a coordinator that validates the response after its Run returned: the
-	//! operation succeeded, refund the last admitted retry to the quota it was charged to, or NO_RETRY_REFUND to the
-	//! bound quota. Settles once; a later report of the same operation changes nothing. Coordinator-owned budgets only.
+	//! operation succeeded, refund the last admitted retry and the throttled retries before it to the quotas they were
+	//! charged to, or NO_RETRY_REFUND to the bound quota. Settles once; a later report of the same operation changes
+	//! nothing. Coordinator-owned budgets only.
 	DUCKDB_API void ReportSuccess();
 	//! The coordinator's final word: the operation failed, the last admitted retry is not refunded. Coordinator-owned
 	//! budgets only.
@@ -179,8 +196,10 @@ public:
 
 private:
 	//! Core's hook runs after admission/backoff, outside the attempt's transport-error handling.
-	void Run(const std::function<HTTPRetryDecision()> &attempt, const std::function<void()> &before_retry);
-	bool ConsumeAndWait(const HTTPRetryDecision &decision);
+	HTTPRetryStopReason Run(const std::function<HTTPRetryDecision()> &attempt,
+	                        const std::function<void()> &before_retry);
+	//! Return NONE after admission and backoff, otherwise the reason admission was refused.
+	HTTPRetryStopReason ConsumeAndWait(const HTTPRetryDecision &decision);
 	//! Admit a corrected re-send within MAX_CORRECTIONS.
 	bool AdmitCorrection();
 	uint64_t ThrottleExtraRetries() const;
@@ -188,7 +207,7 @@ private:
 	void Settle(bool success);
 	//! Explicit decisions and reports belong to a coordinator-owned budget; anything else is a programming error.
 	void RequireCoordinator(const char *what) const;
-	//! Forget the last admitted retry, so that nothing is refunded for it.
+	//! Forget the last admitted retry and the throttled retries before it, so that nothing is refunded for them.
 	void ForgetLastRetry();
 
 private:
@@ -196,6 +215,10 @@ private:
 	const uint64_t retries;
 	const uint64_t retry_wait_ms;
 	const float retry_backoff;
+	//! Whether the host quota may refuse a throttled retry; when not, it is charged what the quota has left.
+	const bool retry_quota_throttled;
+	//! Smallest base wait of throttled retries.
+	const uint64_t retry_throttled_wait_ms;
 	//! Who settles the outcome with the quota.
 	const HTTPRetryOutcomeOwner owner;
 
@@ -218,8 +241,10 @@ private:
 	//! Quota and tokens of the most recent admitted retry, refunded on success.
 	shared_ptr<HTTPRetryQuota> last_retry_quota;
 	int64_t last_retry_cost = 0;
-	bool quota_exhausted = false;
-	bool corrections_exhausted = false;
+	bool last_retry_throttled = false;
+	//! Quotas and tokens of the throttled retries before the most recent one, refunded on success as well, as a host
+	//! that throttles requests which then get through is not failing
+	vector<HTTPThrottledRetryCharge> earlier_throttled_retries;
 };
 
 } // namespace duckdb
